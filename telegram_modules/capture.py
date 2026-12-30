@@ -1,9 +1,12 @@
 import asyncio
+import inspect
 import json
 import os
 import re
-from collections import defaultdict
-from . import hook
+from collections import defaultdict, deque
+from contextvars import ContextVar
+from dataclasses import dataclass, field
+from .runtime import current_run, find_save_node
 from .defs.captures import CAPTURE_FIELD_LIST
 from .defs.meta import MetaField
 from .defs.formatters import calc_lora_hash, calc_model_hash, extract_embedding_names, extract_embedding_hashes
@@ -26,17 +29,92 @@ class OutputCacheCompat:
     def get_cache(self, node_id, unique_id=None): return None
 
 
-# ---------------------------------------------------------------------------
-# Runtime-resolved node text store.
-# Populated by Capture.get_inputs() after awaiting get_input_data() per node.
-# Keyed by node_id (str) -> resolved text (str).
-# This is the only reliable source for wildcard-expanded / dynamic text.
-# ---------------------------------------------------------------------------
-_resolved_node_texts: dict = {}
+@dataclass
+class _CaptureValues:
+    texts: dict = field(default_factory=dict)
 
 
-def _clear_resolved_texts():
-    _resolved_node_texts.clear()
+_capture_values = ContextVar("telegram_capture_values", default=None)
+
+
+def _captured_values():
+    values = _capture_values.get()
+    if values is None:
+        values = _CaptureValues()
+        _capture_values.set(values)
+    return values
+
+
+def _coerce_text_value(value, batch_index=0):
+    if isinstance(value, str):
+        return value if value.strip() else None
+    if isinstance(value, (list, tuple)):
+        if not value:
+            return None
+        idx = min(max(batch_index, 0), len(value) - 1)
+        item = value[idx]
+        return item if isinstance(item, str) and item.strip() else None
+    return None
+
+
+def _has_text_value(value):
+    if isinstance(value, str):
+        return bool(value.strip())
+    if isinstance(value, (list, tuple)):
+        return any(isinstance(item, str) and item.strip() for item in value)
+    return False
+
+
+def _resolve_number_from_graph(value, prompt, input_keys=(), _visited=None):
+    """Resolve a numeric/string widget value through primitive/value-node links."""
+    if isinstance(value, (str, int, float)) and not isinstance(value, bool):
+        return value
+    if not _is_link(value):
+        return None
+    node_id = str(value[0])
+    visited = set() if _visited is None else _visited
+    if node_id in visited:
+        return None
+    visited = visited | {node_id}
+    node = prompt.get(node_id)
+    if node is None:
+        return None
+    node_inputs = node.get("inputs", {})
+    keys = tuple(input_keys) + ("value", "float", "number", "scale_by", "upscale_by", "string", "text")
+    for key in keys:
+        if key not in node_inputs:
+            continue
+        resolved = _resolve_number_from_graph(node_inputs[key], prompt, input_keys, visited)
+        if resolved is not None:
+            return resolved
+    return None
+
+
+def _resolve_seed(node_inputs, prompt):
+    keys = ("noise_seed", "seed")
+    for key in keys:
+        seed = _resolve_number_from_graph(node_inputs.get(key), prompt, keys)
+        if seed is not None:
+            return int(seed)
+    return None
+
+
+def _resolve_sampler_seed(node, prompt):
+    inputs = node.get("inputs", {})
+    seed = _resolve_seed(inputs, prompt)
+    noise = inputs.get("noise")
+    if seed is None and _is_link(noise):
+        noise_node = prompt.get(str(noise[0]), {})
+        seed = _resolve_seed(noise_node.get("inputs", {}), prompt)
+    return seed
+
+
+def _captured_texts():
+    values = _capture_values.get()
+    if values is not None:
+        return values.texts
+    run = current_run.get()
+    return run.recorded_texts if run is not None else {}
 
 
 # ---------------------------------------------------------------------------
@@ -94,7 +172,10 @@ def _resolve_primitive_link(value, prompt):
         if not src_node:
             break
         src_inputs = src_node.get("inputs", {})
-        
+
+        if src_node.get("class_type") == "mxSlider":
+            return src_inputs.get("Xf" if src_inputs.get("isfloatX") else "Xi")
+
         resolved = False
         # Look for common value keys used in primitives and value-routers
         for k in ("value", "seed", "noise_seed", "seed_value", "int_value", "int", "float", "string", "text", "sampler_name", "scheduler", "steps", "cfg", "denoise", "width", "height"):
@@ -116,6 +197,7 @@ def _resolve_primitive_link(value, prompt):
         return None
         
     return value
+
 
 def _resolve_text_from_graph(value, prompt, outputs, _visited=None, batch_index=0):
     """
@@ -147,7 +229,7 @@ def _resolve_text_from_graph(value, prompt, outputs, _visited=None, batch_index=
 
     # ── 1. Runtime interception cache
     slot_key = f"{node_id}:{out_slot}"
-    cached_text = _resolved_node_texts.get(slot_key) or _resolved_node_texts.get(node_id)
+    cached_text = _captured_texts().get(slot_key) or _captured_texts().get(node_id)
     if cached_text and isinstance(cached_text, str) and cached_text.strip():
         return cached_text
 
@@ -225,7 +307,7 @@ def _resolve_text_from_graph(value, prompt, outputs, _visited=None, batch_index=
 
 def _resolve_clip_text_encode_prompt(node_id, prompt, outputs, batch_index=0):
     nid = str(node_id)
-    cached_text = _resolved_node_texts.get(nid)
+    cached_text = _captured_texts().get(nid)
     if cached_text:
         return cached_text
 
@@ -313,7 +395,7 @@ def _find_guider_node_with_conditioning(node_id, prompt):
     return None, None
 
 
-def _find_prompt_texts(prompt, outputs, batch_index=0):
+def _find_prompt_texts(prompt, outputs, batch_index=0, sampler_node_id=None):
     SAMPLER_CLASSES = {
         "KSampler", "KSamplerAdvanced", "SamplerCustom",
         "KSamplerSelect", "KSampler_inspire",
@@ -325,7 +407,12 @@ def _find_prompt_texts(prompt, outputs, batch_index=0):
                          "cfg_guider", "noise", "sigmas"}
     GUIDER_CLASSES = {"CFGGuider", "BasicGuider", "DualCFGGuider", "Guider"}
 
-    for node_id, node in prompt.items():
+    ordered_ids = list(prompt.keys())
+    if sampler_node_id is not None and str(sampler_node_id) in prompt:
+        ordered_ids.remove(str(sampler_node_id))
+        ordered_ids.insert(0, str(sampler_node_id))
+    for node_id in ordered_ids:
+        node = prompt[node_id]
         class_type = node.get("class_type", "")
         node_inputs = node.get("inputs", {})
 
@@ -376,36 +463,55 @@ def _get_outputs_cache():
 
 class Capture:
     @classmethod
-    async def get_inputs(cls):
+    async def get_inputs(cls, batch_index=0, save_node_id=None):
+        """
+        Collect capturable field values from the ancestry of the output node.
+
+        get_input_data is called with execution_list=None: we have no
+        ExecutionList, and passing CacheSet/HierarchicalCache makes
+        get_input_data call .get_cache() on types that do not implement it.
+        Linked inputs therefore come back as (None,) and are resolved by
+        walking the prompt graph instead -- the primary path for every
+        sampler field (seed, steps, cfg, sampler_name, scheduler).
+        """
         from execution import get_input_data
         from comfy_execution.graph import DynamicPrompt
 
-        _clear_resolved_texts()
-        hook.current_save_image_node_id = -1
+        run = current_run.get()
+        values = _CaptureValues(texts=dict(run.recorded_texts) if run is not None else {})
+        _capture_values.set(values)
         inputs = {}
-        prompt = hook.current_prompt
-        if not prompt:
+        if run is None or not run.prompt:
             return inputs
 
-        extra_data = hook.current_extra_data
+        prompt = run.prompt
+        save_node_id = find_save_node(prompt, save_node_id)
+        active_node_ids = (
+            set(Trace.trace(save_node_id, prompt)) if save_node_id is not None else None
+        )
+        extra_data = run.extra_data
 
         raw_outputs = None
         outputs = None
-        if hook.prompt_executer and hook.prompt_executer.caches:
-            raw_outputs = hook.prompt_executer.caches.outputs
+        caches = getattr(run.executor, "caches", None)
+        if caches is not None:
+            raw_outputs = caches.outputs
             outputs = (
                 raw_outputs
                 if hasattr(raw_outputs, "get_output_cache")
                 else OutputCacheCompat(raw_outputs)
             )
 
+        # Bulk-populate texts from HierarchicalCache so graph-walk text
+        # resolution can find runtime (wildcard-expanded) values.
         if raw_outputs is not None:
             _gc = getattr(raw_outputs, "get", None)
             if _gc:
-                for _nid in list(prompt.keys()):
+                cache_node_ids = active_node_ids or set(prompt.keys())
+                for _nid in cache_node_ids:
                     try:
                         _cr = _gc(str(_nid))
-                        if asyncio.iscoroutine(_cr):
+                        if inspect.isawaitable(_cr):
                             _cr = await _cr
                         if _cr is None:
                             continue
@@ -416,51 +522,40 @@ class Capture:
                             if isinstance(_sv, list) and len(_sv) == 1:
                                 _sv = _sv[0]
                             if isinstance(_sv, str) and _sv.strip():
-                                _resolved_node_texts[f"{_nid}:{_si}"] = _sv
-                                if str(_nid) not in _resolved_node_texts:
-                                    _resolved_node_texts[str(_nid)] = _sv
+                                values.texts[f"{_nid}:{_si}"] = _sv
+                                if str(_nid) not in values.texts:
+                                    values.texts[str(_nid)] = _sv
                     except Exception:
                         pass
 
         for node_id, obj in prompt.items():
+            if active_node_ids is not None and node_id not in active_node_ids:
+                continue
             class_type = obj["class_type"]
             if class_type not in NODE_CLASS_MAPPINGS:
                 continue
             obj_class = NODE_CLASS_MAPPINGS[class_type]
             node_inputs = obj.get("inputs", {})
 
-            from .nodes.node import SaveImageWithMetaData as _SaveNode
-            if obj_class == _SaveNode and hook.current_save_image_node_id == -1:
-                hook.current_save_image_node_id = node_id
-
             try:
-                import inspect
-                _caches = getattr(hook.prompt_executer, "caches", None)
-                for _exec_arg in (_caches, None, raw_outputs):
-                    try:
-                        input_data = get_input_data(
-                            node_inputs, obj_class, node_id, _exec_arg,
-                            DynamicPrompt(prompt), extra_data
-                        )
-                        if asyncio.iscoroutine(input_data) or hasattr(input_data, "__await__"):
-                            input_data = await input_data
-                        _dbg = input_data[0] if isinstance(input_data, (list,tuple)) and input_data else {}
-                        _has_real = any(
-                            v is not None and not (isinstance(v, tuple) and v == (None,))
-                            for v in _dbg.values()
-                        )
-                        if _has_real:
-                            break
-                    except Exception:
-                        input_data = [{}]
+                input_data = get_input_data(
+                    node_inputs, obj_class, node_id, None,
+                    DynamicPrompt(prompt), extra_data
+                )
+                if inspect.isawaitable(input_data):
+                    input_data = await input_data
+                _dbg = input_data[0] if isinstance(input_data, (list, tuple)) and input_data else {}
+                if not isinstance(_dbg, dict):
+                    _dbg = {}
             except Exception:
-                input_data = [{}]
+                input_data = ({}, {}, {})
 
+            # For CLIPTextEncode with a linked text input, resolve via cache.
             if class_type == "CLIPTextEncode" and raw_outputs is not None:
-                _dbg = input_data[0] if isinstance(input_data, (list,tuple)) and input_data else {}
+                _dbg = input_data[0] if isinstance(input_data, (list, tuple)) and input_data else {}
                 _txt = _dbg.get("text")
                 _txt_missing = (_txt is None or _txt == (None,)
-                                or (isinstance(_txt, (list,tuple)) and len(_txt) == 1 and _txt[0] is None))
+                                or (isinstance(_txt, (list, tuple)) and len(_txt) == 1 and _txt[0] is None))
                 if _txt_missing:
                     _link = node_inputs.get("text")
                     if _is_link(_link):
@@ -470,7 +565,7 @@ class Capture:
                             _gc = getattr(raw_outputs, "get", None)
                             if _gc:
                                 _cr = _gc(_src_nid)
-                                if asyncio.iscoroutine(_cr):
+                                if inspect.isawaitable(_cr):
                                     _cr = await _cr
                                 if _cr is not None:
                                     _src_outputs = getattr(_cr, "outputs", None)
@@ -479,14 +574,17 @@ class Capture:
                                         if isinstance(_slot, list) and len(_slot) == 1:
                                             _slot = _slot[0]
                                         if isinstance(_slot, str) and _slot.strip():
-                                            _resolved_node_texts[str(node_id)] = _slot
+                                            values.texts[str(node_id)] = _slot
                         except Exception:
                             pass
 
             _rid = str(node_id)
 
-            if raw_outputs is not None and not _resolved_node_texts.get("__cache_scanned__"):
-                _resolved_node_texts["__cache_scanned__"] = "1"
+            if (
+                raw_outputs is not None and not hasattr(raw_outputs, "prompts")
+                and not values.texts.get("__cache_scanned__")
+            ):
+                values.texts["__cache_scanned__"] = "1"
                 _cache_dict = getattr(raw_outputs, "cache", {})
                 for _entry in _cache_dict.values():
                     try:
@@ -503,9 +601,9 @@ class Capture:
                             if isinstance(_sv, list) and len(_sv) == 1:
                                 _sv = _sv[0]
                             if isinstance(_sv, str) and _sv.strip():
-                                _resolved_node_texts[f"{_entry_nid}:{_si}"] = _sv
-                                if _entry_nid not in _resolved_node_texts:
-                                    _resolved_node_texts[_entry_nid] = _sv
+                                values.texts[f"{_entry_nid}:{_si}"] = _sv
+                                if _entry_nid not in values.texts:
+                                    values.texts[_entry_nid] = _sv
                     except Exception:
                         pass
 
@@ -517,8 +615,8 @@ class Capture:
                     if isinstance(_tv, list) and _tv:
                         _tv = _tv[0]
                     if isinstance(_tv, str) and _tv.strip():
-                        if _rid not in _resolved_node_texts:
-                            _resolved_node_texts[_rid] = _tv
+                        if _rid not in values.texts:
+                            values.texts[_rid] = _tv
                         break
 
             for node_class, metas in CAPTURE_FIELD_LIST.items():
@@ -542,7 +640,8 @@ class Capture:
                     selector = field_data.get("selector")
                     if selector:
                         try:
-                            v = selector(node_id, obj, prompt, extra_data, outputs, input_data)
+                            kwargs = {"batch_index": batch_index} if field_data.get("per_image") else {}
+                            v = selector(node_id, obj, prompt, extra_data, outputs, input_data, **kwargs)
                         except Exception:
                             v = None
                         cls._append_value(inputs, meta, node_id, v)
@@ -553,15 +652,23 @@ class Capture:
                         continue
 
                     value = input_data[0].get(field_name) if isinstance(input_data, (list, tuple)) and input_data else None
-                    if value is None:
-                        continue
+                    # Wired inputs come back as (None,): walk the graph instead.
+                    if value is None or value == (None,):
+                        raw = obj.get("inputs", {}).get(field_name)
+                        if not _is_link(raw):
+                            continue
+                        value = raw
 
                     if _is_link(value):
                         if meta in (MetaField.POSITIVE_PROMPT, MetaField.NEGATIVE_PROMPT):
-                            value = _resolve_text_from_graph(value, prompt, _get_outputs_cache())
+                            value = _resolve_text_from_graph(
+                                value, prompt, _get_outputs_cache(), batch_index=batch_index
+                            )
                         else:
                             value = _resolve_primitive_link(value, prompt)
-                            
+                            if _is_link(value):
+                                value = None  # unknown source node
+
                     if value is None or (isinstance(value, tuple) and value == (None,)):
                         continue
 
@@ -657,12 +764,12 @@ class Capture:
         return lora_strings, lora_hashes_string, updated_prompts
 
     @classmethod
-    def gen_pnginfo_dict(cls, inputs_before_sampler_node, inputs_before_this_node, prompt, save_civitai_sampler=True, batch_index=0):
+    def gen_pnginfo_dict(cls, inputs_before_sampler_node, inputs_before_this_node, prompt, save_civitai_sampler=True, batch_index=0, sampler_node_id=None, allow_partial=False):
         pnginfo = {}
 
         if not inputs_before_sampler_node:
             inputs_before_sampler_node = defaultdict(list)
-            cls._collect_all_metadata(prompt, inputs_before_sampler_node)
+            cls._collect_all_metadata(prompt, inputs_before_sampler_node, sampler_node_id=sampler_node_id, batch_index=batch_index)
 
         outputs = _get_outputs_cache()
 
@@ -677,7 +784,7 @@ class Capture:
 
         if (not current_positive or _is_link(current_positive) or
                 not current_negative or _is_link(current_negative)):
-            graph_pos, graph_neg = _find_prompt_texts(prompt, outputs, batch_index=batch_index)
+            graph_pos, graph_neg = _find_prompt_texts(prompt, outputs, batch_index=batch_index, sampler_node_id=sampler_node_id)
             if graph_pos and (not current_positive or _is_link(current_positive)):
                 inputs_before_sampler_node[MetaField.POSITIVE_PROMPT] = [("graph", graph_pos)]
             if graph_neg and (not current_negative or _is_link(current_negative)):
@@ -688,6 +795,14 @@ class Capture:
 
         def extract(meta_key, label, source=inputs_before_sampler_node):
             val_list = source.get(meta_key, [])
+            if meta_key == MetaField.SEED:
+                val_list = sorted(
+                    val_list,
+                    key=lambda link: (
+                        prompt.get(str(link[0]), {}).get("class_type", "")
+                        != "CR Seed"
+                    ),
+                )
             for link in val_list:
                 if len(link) <= 1:
                     continue
@@ -720,31 +835,47 @@ class Capture:
         pnginfo["Positive prompt"] = positive.strip()
         pnginfo["Negative prompt"] = negative.strip()
 
+        seed_sampler_id = sampler_node_id
         if not extract(MetaField.STEPS, "Steps"):
+            # Fallback: read critical sampler fields directly from the prompt
+            # graph. Prefer the sampler with denoise=1.0 (generation pass)
+            # over any upscale/hires sampler with denoise < 1.0, and resolve
+            # linked widget values (primitive nodes, mxSlider, ...) through
+            # the graph instead of trusting capture alone.
+            _sampler_candidates = []
             for _nid, _node in prompt.items():
                 _ni = _node.get("inputs", {})
-                
-                _steps = _resolve_primitive_link(_ni.get("steps"), prompt)
-                _cfg = _resolve_primitive_link(_ni.get("cfg"), prompt)
-                _sampler_name = _resolve_primitive_link(_ni.get("sampler_name"), prompt)
-                
-                if _steps is not None and _sampler_name is not None and _cfg is not None:
-                    if isinstance(_steps, (int, float, str)):
-                        inputs_before_sampler_node[MetaField.STEPS] = [(_nid, _steps)]
-                        if not inputs_before_sampler_node.get(MetaField.SAMPLER_NAME):
-                            inputs_before_sampler_node[MetaField.SAMPLER_NAME] = [(_nid, _sampler_name)]
-                        if not inputs_before_sampler_node.get(MetaField.SCHEDULER):
-                            inputs_before_sampler_node[MetaField.SCHEDULER] = [(_nid, _resolve_primitive_link(_ni.get("scheduler", "normal"), prompt))]
-                        if not inputs_before_sampler_node.get(MetaField.CFG):
-                            inputs_before_sampler_node[MetaField.CFG] = [(_nid, _cfg)]
-                        _seed = _ni.get("seed") or _ni.get("noise_seed")
-                        _seed = _resolve_primitive_link(_seed, prompt)
-                        if not inputs_before_sampler_node.get(MetaField.SEED) and _seed is not None:
-                            inputs_before_sampler_node[MetaField.SEED] = [(_nid, _seed)]
-                        break
+                if not ("steps" in _ni and "sampler_name" in _ni and "cfg" in _ni):
+                    continue
+                _denoise = _ni.get("denoise", 1.0)
+                _sampler_candidates.append((_nid, _ni, _denoise if isinstance(_denoise, (int, float)) and not isinstance(_denoise, bool) else 1.0))
+            _sampler_candidates.sort(
+                key=lambda x: (-x[2] if x[2] >= 1.0 else x[2], -x[1].get("steps", 0) if isinstance(x[1].get("steps"), (int, float)) else 0)
+            )
+            if _sampler_candidates:
+                _nid, _ni, _ = _sampler_candidates[0]
+                if not inputs_before_sampler_node.get(MetaField.STEPS):
+                    _v = _resolve_number_from_graph(_ni.get("steps"), prompt, ("steps",))
+                    if _v is not None:
+                        inputs_before_sampler_node[MetaField.STEPS] = [(_nid, _v)]
+                if not inputs_before_sampler_node.get(MetaField.SAMPLER_NAME):
+                    _v = _resolve_number_from_graph(_ni.get("sampler_name"), prompt, ("sampler_name",))
+                    if _v is not None:
+                        inputs_before_sampler_node[MetaField.SAMPLER_NAME] = [(_nid, _v)]
+                if not inputs_before_sampler_node.get(MetaField.SCHEDULER):
+                    _v = _resolve_number_from_graph(_ni.get("scheduler", "normal"), prompt, ("scheduler",))
+                    if _v is not None:
+                        inputs_before_sampler_node[MetaField.SCHEDULER] = [(_nid, _v)]
+                if not inputs_before_sampler_node.get(MetaField.CFG):
+                    _v = _resolve_number_from_graph(_ni.get("cfg"), prompt, ("cfg",))
+                    if _v is not None:
+                        inputs_before_sampler_node[MetaField.CFG] = [(_nid, _v)]
+                if seed_sampler_id is None:
+                    seed_sampler_id = _nid
             if not extract(MetaField.STEPS, "Steps"):
                 print_warning("Steps are empty, full metadata won't be added!")
-                return {}
+                if not allow_partial:
+                    return {}
 
         samplers = inputs_before_sampler_node.get(MetaField.SAMPLER_NAME)
         schedulers = inputs_before_sampler_node.get(MetaField.SCHEDULER)
@@ -759,6 +890,24 @@ class Capture:
 
         extract(MetaField.CFG, "CFG scale")
         extract(MetaField.SEED, "Seed")
+
+        if "Seed" not in pnginfo:
+            sampler = prompt.get(str(seed_sampler_id)) if seed_sampler_id is not None else None
+            seed = _resolve_sampler_seed(sampler, prompt) if sampler is not None else None
+            if seed is None:
+                # No traced sampler (e.g. SamplerCustomAdvanced with only
+                # linked sigmas/sampler settings): take the first denoise>=1
+                # sampler in the prompt, resolving through the graph.
+                for node in prompt.values():
+                    if node.get("class_type") not in {"KSampler", "KSamplerAdvanced", "KSampler (Efficient)", "KSampler Adv. (Efficient)", "KSampler SDXL (Eff.)"}:
+                        continue
+                    denoise = node.get("inputs", {}).get("denoise", 1.0)
+                    if isinstance(denoise, (int, float)) and denoise >= 1.0:
+                        seed = _resolve_sampler_seed(node, prompt)
+                        if seed is not None:
+                            break
+            if seed is not None:
+                pnginfo["Seed"] = str(seed)
 
         clip_skip = extract(MetaField.CLIP_SKIP, "Clip skip")
         if clip_skip is None:
@@ -804,17 +953,28 @@ class Capture:
         return pnginfo
 
     @classmethod
-    def _collect_all_metadata(cls, prompt, result_dict):
+    def _collect_all_metadata(cls, prompt, result_dict, sampler_node_id=None, batch_index=0):
         outputs = _get_outputs_cache()
 
         def _append_metadata(meta, node_id, value):
             if value is not None:
                 result_dict[meta].append((node_id, value, 0))
 
+        selected_sampler = (
+            prompt.get(str(sampler_node_id)) if sampler_node_id is not None else None
+        )
+        sampler_fields = {"seed", "noise_seed", "steps", "cfg", "sampler_name", "scheduler"}
+        if selected_sampler is None:
+            sampler_with_fields = Trace.find_node_with_fields(prompt, sampler_fields)
+        elif sampler_fields & selected_sampler.get("inputs", {}).keys():
+            sampler_with_fields = (str(sampler_node_id), selected_sampler)
+        else:
+            sampler_with_fields = (None, None)
+
         resolved = {
             "prompt": Trace.find_node_with_fields(prompt, {"positive", "negative"}),
             "denoise": Trace.find_node_with_fields(prompt, {"denoise"}),
-            "sampler": Trace.find_node_with_fields(prompt, {"seed", "steps", "cfg", "sampler_name", "scheduler"}),
+            "sampler": sampler_with_fields,
             "size": Trace.find_node_with_fields(prompt, {"width", "height"}),
             "model": Trace.find_node_with_fields(prompt, {"ckpt_name"}),
         }
@@ -839,7 +999,7 @@ class Capture:
         denoise_node = resolved.get("denoise")
         if denoise_node and denoise_node[1] is not None:
             node_id, node = denoise_node
-            val = _resolve_primitive_link(node.get("inputs", {}).get("denoise"), prompt)
+            val = _resolve_number_from_graph(node.get("inputs", {}).get("denoise"), prompt, ("denoise",))
             _append_metadata(MetaField.DENOISE, node_id, val)
 
         sampler_node = resolved.get("sampler")
@@ -849,13 +1009,17 @@ class Capture:
             for key, meta in {
                 "sampler_name": MetaField.SAMPLER_NAME,
                 "scheduler": MetaField.SCHEDULER,
-                "seed": MetaField.SEED,
                 "steps": MetaField.STEPS,
                 "cfg": MetaField.CFG,
             }.items():
-                _append_metadata(meta, node_id, _resolve_primitive_link(inputs.get(key), prompt))
+                _append_metadata(meta, node_id, _resolve_number_from_graph(inputs.get(key), prompt, (key,)))
+            _append_metadata(MetaField.SEED, node_id, _resolve_sampler_seed(node, prompt))
         else:
-            for nid, node in prompt.items():
+            custom_candidates = (
+                [(str(sampler_node_id), selected_sampler)]
+                if selected_sampler is not None else list(prompt.items())
+            )
+            for nid, node in custom_candidates:
                 ni = node.get("inputs", {})
                 if not (_is_link(ni.get("cfg_guider")) or _is_link(ni.get("guider"))):
                     continue
@@ -864,27 +1028,27 @@ class Capture:
                     noise_node = prompt.get(str(noise_link[0]))
                     if noise_node:
                         seed = noise_node.get("inputs", {}).get("noise_seed") or noise_node.get("inputs", {}).get("seed")
-                        _append_metadata(MetaField.SEED, str(noise_link[0]), _resolve_primitive_link(seed, prompt))
+                        _append_metadata(MetaField.SEED, str(noise_link[0]), _resolve_seed(noise_node.get("inputs", {}), prompt))
                 sigmas_link = ni.get("sigmas")
                 if _is_link(sigmas_link):
                     sig_node = prompt.get(str(sigmas_link[0]))
                     if sig_node:
                         sig_in = sig_node.get("inputs", {})
-                        _append_metadata(MetaField.STEPS, str(sigmas_link[0]), _resolve_primitive_link(sig_in.get("steps"), prompt))
-                        _append_metadata(MetaField.SCHEDULER, str(sigmas_link[0]), _resolve_primitive_link(sig_in.get("scheduler"), prompt))
-                        _append_metadata(MetaField.DENOISE, str(sigmas_link[0]), _resolve_primitive_link(sig_in.get("denoise"), prompt))
+                        _append_metadata(MetaField.STEPS, str(sigmas_link[0]), _resolve_number_from_graph(sig_in.get("steps"), prompt, ("steps",)))
+                        _append_metadata(MetaField.SCHEDULER, str(sigmas_link[0]), _resolve_number_from_graph(sig_in.get("scheduler"), prompt, ("scheduler",)))
+                        _append_metadata(MetaField.DENOISE, str(sigmas_link[0]), _resolve_number_from_graph(sig_in.get("denoise"), prompt, ("denoise",)))
                 sampler_link = ni.get("sampler")
                 if _is_link(sampler_link):
                     samp_node = prompt.get(str(sampler_link[0]))
                     if samp_node:
                         samp_in = samp_node.get("inputs", {})
-                        _append_metadata(MetaField.SAMPLER_NAME, str(sampler_link[0]), _resolve_primitive_link(samp_in.get("sampler_name"), prompt))
+                        _append_metadata(MetaField.SAMPLER_NAME, str(sampler_link[0]), _resolve_number_from_graph(samp_in.get("sampler_name"), prompt, ("sampler_name",)))
                 guider_link = ni.get("cfg_guider") or ni.get("guider")
                 if _is_link(guider_link):
                     g_node = prompt.get(str(guider_link[0]))
                     if g_node:
                         g_in = g_node.get("inputs", {})
-                        _append_metadata(MetaField.CFG, str(guider_link[0]), _resolve_primitive_link(g_in.get("cfg"), prompt))
+                        _append_metadata(MetaField.CFG, str(guider_link[0]), _resolve_number_from_graph(g_in.get("cfg"), prompt, ("cfg",)))
                 break
 
         size_node = resolved.get("size")
@@ -895,9 +1059,9 @@ class Capture:
                 "width": MetaField.IMAGE_WIDTH,
                 "height": MetaField.IMAGE_HEIGHT,
             }.items():
-                _append_metadata(meta, node_id, _resolve_primitive_link(inputs.get(key), prompt))
+                _append_metadata(meta, node_id, _resolve_number_from_graph(inputs.get(key), prompt, (key,)))
 
-        pos_text, neg_text = _find_prompt_texts(prompt, outputs, batch_index=0)
+        pos_text, neg_text = _find_prompt_texts(prompt, outputs, batch_index=batch_index, sampler_node_id=sampler_node_id)
         found_prompts = bool(pos_text or neg_text)
         if pos_text:
             _append_metadata(MetaField.POSITIVE_PROMPT, "graph", pos_text)

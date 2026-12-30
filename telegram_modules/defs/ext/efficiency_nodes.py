@@ -37,6 +37,87 @@ def get_lora_data_stack(input_data, attribute):
     ][:lora_count]
 
 
+def _is_link(value):
+     return (
+         isinstance(value, (list, tuple))
+         and len(value) == 2
+         and isinstance(value[0], (str, int))
+         and isinstance(value[1], int)
+     )
+
+
+def _resolve_link(value, prompt, visited=None):
+     if isinstance(value, (str, int, float, bool)):
+         return value
+     if not _is_link(value):
+         return None
+
+     node_id, output_slot = str(value[0]), value[1]
+     visited = set() if visited is None else visited
+     marker = (node_id, output_slot)
+     if marker in visited:
+         return None
+     visited = visited | {marker}
+
+     node = prompt.get(node_id)
+     if node is None:
+         return None
+     inputs = node.get("inputs", {})
+     class_type = node.get("class_type", "")
+
+     if class_type == "mxSlider" and output_slot == 0:
+         key = "Xf" if inputs.get("isfloatX") else "Xi"
+         return _resolve_link(inputs.get(key), prompt, visited)
+     if class_type == "PrimitiveFloat":
+         return _resolve_link(inputs.get("value"), prompt, visited)
+     if class_type == "CR Seed":
+         return _resolve_link(inputs.get("seed"), prompt, visited)
+     if class_type == "Sampler Scheduler Settings (JPS)" and output_slot == 0:
+         return _resolve_link(inputs.get("sampler_name"), prompt, visited)
+
+     for field_name in (
+         "value",
+         "seed",
+         "noise_seed",
+         "seed_value",
+         "int_value",
+         "int",
+         "float",
+         "string",
+         "text",
+         "sampler_name",
+         "scheduler",
+         "steps",
+         "cfg",
+         "denoise",
+         "Xi",
+         "Xf",
+     ):
+         if field_name in inputs:
+             resolved = _resolve_link(inputs[field_name], prompt, visited)
+             if resolved is not None:
+                 return resolved
+     return None
+
+
+def _efficiency_field(field_name, source_field=None, runtime_first=False):
+     def select(node_id, obj, prompt, extra_data, outputs, input_data):
+         inputs = obj.get("inputs", {})
+         runtime_inputs = input_data[0] if isinstance(input_data, (list, tuple)) and input_data else {}
+         runtime_value = runtime_inputs.get(source_field or field_name)
+         if runtime_first and isinstance(runtime_value, (str, int, float, bool)):
+             return runtime_value
+         value = inputs.get(source_field or field_name)
+         resolved = _resolve_link(value, prompt)
+         if resolved is not None:
+             return resolved
+         if isinstance(runtime_value, (str, int, float, bool)):
+             return runtime_value
+         value = inputs.get(source_field or field_name)
+         return value if isinstance(value, (str, int, float, bool)) else None
+     return {"selector": select}
+
+
 SAMPLERS = {
     "KSampler (Efficient)": {
         "positive": "positive",
@@ -85,12 +166,15 @@ CAPTURE_FIELD_LIST = {
         MetaField.IMAGE_HEIGHT: {"field_name": "empty_latent_height"},
     },
     "KSampler (Efficient)": {
+        MetaField.SEED: _efficiency_field("seed", runtime_first=True),
+        MetaField.STEPS: _efficiency_field("steps"),
+        MetaField.CFG: _efficiency_field("cfg"),
+        MetaField.SAMPLER_NAME: _efficiency_field("sampler_name"),
+        MetaField.SCHEDULER: _efficiency_field("scheduler"),
+        MetaField.DENOISE: _efficiency_field("denoise"),
+    },
+    "CR Seed": {
         MetaField.SEED: {"field_name": "seed"},
-        MetaField.STEPS: {"field_name": "steps"},
-        MetaField.CFG: {"field_name": "cfg"},
-        MetaField.SAMPLER_NAME: {"field_name": "sampler_name"},
-        MetaField.SCHEDULER: {"field_name": "scheduler"},
-        MetaField.DENOISE: {"field_name": "denoise"},
     },
     "KSampler Adv. (Efficient)": {
         MetaField.SEED: {"field_name": "noise_seed"},

@@ -179,7 +179,7 @@ class TelegramSender:
                 "subdirectory_name": ("STRING", {"default": ""}),
                 "debug_metadata": ("BOOLEAN", {"default": False}),
             },
-            "hidden": {"prompt": "PROMPT", "extra_pnginfo": "EXTRA_PNGINFO"}
+            "hidden": {"prompt": "PROMPT", "extra_pnginfo": "EXTRA_PNGINFO", "unique_id": "UNIQUE_ID"}
         }
 
     RETURN_TYPES = ("IMAGE",)
@@ -230,6 +230,7 @@ class TelegramSender:
         debug_metadata=False,
         prompt=None,
         extra_pnginfo=None,
+        unique_id=None,
     ):
         full_config = self._get_full_config()
         bot_token = bot_token_override.strip() if bot_token_override else full_config.get("bot_token", "")
@@ -259,7 +260,7 @@ class TelegramSender:
                 direct_seed = self._extract_direct_seed(prompt)
                 if enable_enhanced_metadata and prompt:
                     try:
-                        pnginfo_dict = await TelegramMetadata.get_metadata(prompt) or {}
+                        pnginfo_dict = await TelegramMetadata.get_metadata(prompt, save_node_id=unique_id) or {}
                     except Exception as error:
                         print(f"[Telegram Sender] Could not extract metadata: {error}")
                 if direct_seed is not None and not pnginfo_dict.get("Seed"):
@@ -339,6 +340,11 @@ class TelegramSender:
                 inputs = node.get("inputs", {})
                 if "sampler" in class_type.lower() or "ksampler" in class_type.lower():
                     seed = inputs.get("seed") or inputs.get("noise_seed") or inputs.get("seed_value")
+                    if isinstance(seed, (list, tuple)) and len(seed) == 2:
+                        source_node = prompt.get(str(seed[0]))
+                        if source_node:
+                            source_inputs = source_node.get("inputs", {})
+                            seed = source_inputs.get("seed") or source_inputs.get("noise_seed") or source_inputs.get("value")
                     normalized = self._normalize_seed_value(seed)
                     if normalized:
                         return normalized
@@ -446,7 +452,7 @@ class TelegramSender:
         if not prompt_dict: return loras
         if enable_enhanced:
             try:
-                pnginfo_dict = await TelegramMetadata.get_metadata(prompt_dict)
+                pnginfo_dict = await TelegramMetadata.get_metadata(prompt_dict, save_node_id=None)
                 if pnginfo_dict and "Lora hashes" in pnginfo_dict:
                     for part in pnginfo_dict["Lora hashes"].split(","):
                         lora_name = part.split(":")[0].strip()
@@ -457,11 +463,36 @@ class TelegramSender:
         try:
             for node in prompt_dict.values():
                 class_type = node.get("class_type", "")
+                inputs = node.get("inputs", {})
                 if "LoraLoader" in class_type:
-                    name = node.get("inputs", {}).get("lora_name", "")
+                    name = inputs.get("lora_name", "")
                     if name:
                         clean = os.path.splitext(os.path.basename(name))[0].lower().strip()
                         if clean not in loras: loras.append(clean)
+                elif class_type == "Power Lora Loader (rgthree)":
+                    widgets = node.get("widgets_values", [])
+                    for key, value in inputs.items():
+                        if (
+                            key.startswith("lora_")
+                            and isinstance(value, dict)
+                            and value.get("on")
+                        ):
+                            widgets.append(value)
+                    for widget in widgets:
+                        if not isinstance(widget, dict) or not widget.get("on"):
+                            continue
+                        name = widget.get("lora")
+                        if name:
+                            clean = os.path.splitext(os.path.basename(name))[0].lower().strip()
+                            if clean not in loras:
+                                loras.append(clean)
+                elif class_type == "Lora Loader Stack (rgthree)":
+                    widgets = node.get("widgets_values", [])
+                    for widget in widgets:
+                        if isinstance(widget, str) and widget != "None":
+                            clean = os.path.splitext(os.path.basename(widget))[0].lower().strip()
+                            if clean not in loras:
+                                loras.append(clean)
         except (AttributeError, TypeError) as error:
             print(f"[Telegram Sender] Could not inspect workflow LoRAs: {error}")
         return loras
@@ -586,12 +617,17 @@ class TelegramSender:
                 )
 
     @staticmethod
+    def _upload_timeout(file_size_mb):
+        read_timeout = max(300, min(900, 60 + int(file_size_mb * 10)))
+        return (10, read_timeout)
+
+    @staticmethod
     def _send_upload(image_path, chat_id, bot_token, as_document, retry_count, retry_delay):
         method = "sendDocument" if as_document else "sendPhoto"
         param_name = "document" if as_document else "photo"
         url = f"https://api.telegram.org/bot{bot_token}/{method}"
         file_size_mb = os.path.getsize(image_path) / (1024 * 1024)
-        timeout = (10, max(60, min(180, 60 + int(file_size_mb * 5))))
+        timeout = TelegramSender._upload_timeout(file_size_mb)
         attempts = max(1, int(retry_count))
 
         for attempt in range(attempts):

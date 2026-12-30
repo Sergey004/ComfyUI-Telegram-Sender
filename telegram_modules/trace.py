@@ -1,9 +1,13 @@
 from collections import deque, defaultdict
 from .defs.samplers import SAMPLERS
 from .utils.log import print_warning
+from .runtime import current_run
 
 KNOWN_SAMPLER_CLASSES = {
     "KSampler",
+    "KSampler (Efficient)",
+    "KSampler Adv. (Efficient)",
+    "KSampler SDXL (Eff.)",
     "KSamplerAdvanced",
     "SamplerCustom",
     "KSamplerSelect",
@@ -13,6 +17,37 @@ KNOWN_SAMPLER_CLASSES = {
     "FluxKSampler",
     "FluxSampler",
     "SamplerCustomAdvanced",
+    "easy kSampler",
+    "easy kSamplerCustom",
+    "easy kSamplerTiled",
+    "easy kSamplerLayerDiffusion",
+    "easy kSamplerInpainting",
+    "easy kSamplerDownscaleUnet",
+    "easy kSamplerSDTurbo",
+    "easy fullCascadeKSampler",
+    "easy cascadeKSampler",
+    "easy unSampler",
+    "Fooocus_KSampler",
+    "Fooocus_KSamplerAdvanced",
+    "Fooocus_KSamplerEfficient",
+    "Fooocus_KSamplerEfficientAdvanced",
+    "RegionalSampler",
+    "RegionalSamplerAdvanced",
+    "TwoSamplersForMask",
+    "TwoAdvancedSamplersForMask",
+    "TwoSamplersForMaskUpscaler",
+    "ImpactKSamplerBasicPipe",
+    "ImpactKSamplerAdvancedBasicPipe",
+    "KSamplerBasicPipe",
+    "KSamplerAdvancedBasicPipe",
+    "KSamplerWrapper",
+    "KSamplerAdvancedWrapper",
+    "TiledKSamplerWrapper",
+    "OverlapTiledSampler",
+    "Unsampler",
+    "SamplerSelfRefineVideo",
+    "KSamplerVariationsWithNoise",
+    "KSamplerVariationsStochastic",
 }
 SAMPLER_HINT_KEYS = {
     "seed",
@@ -27,10 +62,49 @@ SAMPLER_HINT_KEYS = {
 }
 
 class Trace:
-    _trace_cache = {}
-
     @staticmethod
-    def _bfs_traverse(start_node_id, prompt, visit_node, edge_condition=None):
+    def _resolve_node_id(node_id, prompt):
+        if isinstance(node_id, bool) or not isinstance(node_id, (str, int)):
+            return None
+        if node_id in prompt:
+            return node_id
+        alternate_id = str(node_id) if isinstance(node_id, int) else None
+        if alternate_id is not None and alternate_id in prompt:
+            return alternate_id
+        return None
+
+    @classmethod
+    def _linked_node_id(cls, value, prompt):
+        if isinstance(value, (list, tuple)):
+            if (
+                len(value) != 2
+                or isinstance(value[1], bool)
+                or not isinstance(value[1], int)
+                or value[1] < 0
+            ):
+                return None
+            return cls._resolve_node_id(value[0], prompt)
+
+        if not isinstance(value, dict):
+            return None
+
+        link = value.get("link")
+        if isinstance(link, (list, tuple)):
+            return cls._linked_node_id(link, prompt)
+
+        candidate = link
+        if candidate is None:
+            candidate = value.get("node_id")
+        if candidate is None:
+            candidate = value.get("id")
+        return cls._resolve_node_id(candidate, prompt)
+
+    @classmethod
+    def _bfs_traverse(cls, start_node_id, prompt, visit_node, edge_condition=None):
+        start_node_id = cls._resolve_node_id(start_node_id, prompt)
+        if start_node_id is None:
+            return
+
         Q = deque([(start_node_id, 0)])
         visited_nodes = set()
         visited_edges = set()
@@ -45,52 +119,34 @@ class Trace:
             visit_node(current_node_id, node, distance)
 
             for value in node.get("inputs", {}).values():
-                if isinstance(value, list):
-                    values = value
-                else:
-                    values = [value]
+                next_id = cls._linked_node_id(value, prompt)
+                if next_id is None:
+                    continue
 
-                for next_id in values:
-                    if next_id is None:
-                        continue
+                edge = (current_node_id, next_id)
+                if edge in visited_edges or (edge_condition and not edge_condition(current_node_id, next_id)):
+                    continue
 
-                    # Handle dict-based links (ComfyUI internal link structures)
-                    if isinstance(next_id, dict):
-                        next_id = next_id.get("link") or next_id.get("id") or next_id.get("node_id")
-
-                    # Skip if still invalid
-                    if next_id is None or isinstance(next_id, dict):
-                        continue
-
-                    next_id = str(next_id) if isinstance(next_id, int) else next_id
-
-                    edge = (current_node_id, next_id)
-                    if edge in visited_edges or (edge_condition and not edge_condition(current_node_id, next_id)):
-                        continue
-
-                    visited_edges.add(edge)
-                    Q.append((next_id, distance + 1))
-
-    @classmethod
-    def _compute_trace_signature(cls, start_node_id, prompt):
-        structure = []
-        def collect_structure(nid, node, _):
-            structure.append((nid, node.get("class_type", "")))
-        cls._bfs_traverse(start_node_id, prompt, collect_structure)
-        structure.sort()
-        return hash(tuple(structure))
+                visited_edges.add(edge)
+                Q.append((next_id, distance + 1))
 
     @classmethod
     def trace(cls, start_node_id, prompt):
-        sig = cls._compute_trace_signature(start_node_id, prompt)
-        if sig in cls._trace_cache:
-            return cls._trace_cache[sig]
+        resolved_start_node_id = cls._resolve_node_id(start_node_id, prompt)
+        if resolved_start_node_id is None:
+            return {}
+
+        # Cache by start node only within the lifetime of this exact graph.
+        run = current_run.get()
+        cache = run.traces if run is not None and prompt is run.prompt else {}
+        if resolved_start_node_id in cache:
+            return cache[resolved_start_node_id]
 
         trace_tree = {}
         def build_trace(nid, node, dist):
             trace_tree[nid] = (dist, node.get("class_type", ""))
-        cls._bfs_traverse(start_node_id, prompt, build_trace)
-        cls._trace_cache[sig] = trace_tree
+        cls._bfs_traverse(resolved_start_node_id, prompt, build_trace)
+        cache[resolved_start_node_id] = trace_tree
         return trace_tree
 
     @classmethod
@@ -111,7 +167,7 @@ class Trace:
             if required_fields & set(node.get("inputs", {}).keys()):
                 return node_id, node
         return None, None
-    
+
     @classmethod
     def find_all_nodes_with_fields(cls, prompt, required_fields):
         results = []
@@ -122,34 +178,67 @@ class Trace:
 
     @classmethod
     def find_sampler_node_id(cls, trace_tree, prompt=None):
-        node = cls.find_node_by_class_types(
-            trace_tree,
-            KNOWN_SAMPLER_CLASSES | set(SAMPLERS.keys()),
-        )
-        if node:
-            return node
+        """Find the primary sampler node in the trace tree.
+
+        When multiple samplers exist (e.g. 1st pass + upscale pass), the
+        farthest one from the save node is the primary generation sampler
+        whose settings (steps, cfg, seed, sampler) should be reported.
+        """
+        sampler_classes = set(SAMPLERS.keys())
+        best_nid = None
+        best_dist = -1
+        for nid, (dist, class_type) in trace_tree.items():
+            if class_type in sampler_classes and dist > best_dist:
+                best_nid = nid
+                best_dist = dist
+        if best_nid:
+            return best_nid
+
+        # Fall back to known sampler classes and sampler-shaped inputs for
+        # third-party samplers that have no entry in SAMPLERS.
+        known = KNOWN_SAMPLER_CLASSES | sampler_classes
+        best_nid = None
+        best_dist = -1
+        for nid, (dist, class_type) in trace_tree.items():
+            if class_type in known and dist > best_dist:
+                best_nid = nid
+                best_dist = dist
+        if best_nid:
+            return best_nid
 
         if prompt:
-            for node_id in trace_tree:
-                node = prompt.get(str(node_id))
+            for nid in trace_tree:
+                node = prompt.get(str(nid))
                 if not node:
                     continue
                 inputs = node.get("inputs", {})
-                has_positive_negative = (
-                    "positive" in inputs and "negative" in inputs
-                )
+                has_positive_negative = "positive" in inputs and "negative" in inputs
                 has_sampler_hints = bool(SAMPLER_HINT_KEYS & set(inputs.keys()))
                 has_advanced_guider = (
                     ("cfg_guider" in inputs or "guider" in inputs)
                     and ("sigmas" in inputs or "sampler" in inputs)
                 )
-                if (
-                    (has_positive_negative and has_sampler_hints)
-                    or has_advanced_guider
-                ):
-                    return node_id
+                if (has_positive_negative and has_sampler_hints) or has_advanced_guider:
+                    return nid
+            for node_id, node in prompt.items():
+                if node.get("class_type", "") in known:
+                    return str(node_id)
 
-        print_warning("Could not find a sampler node in the trace tree!")
+        trace_types = sorted({
+            class_type
+            for _, class_type in trace_tree.values()
+            if class_type
+        })
+        prompt_types = sorted({
+            node.get("class_type", "")
+            for node in (prompt or {}).values()
+            if node.get("class_type", "")
+        })
+        print_warning(
+            "Could not find a sampler node in the trace tree! "
+            f"trace_types={trace_types} prompt_types={prompt_types}"
+        )
+        return None
 
     @classmethod
     def filter_inputs_by_trace_tree(cls, inputs, trace_tree, prefer_nearest):
