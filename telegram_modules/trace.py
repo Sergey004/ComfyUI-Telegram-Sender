@@ -2,6 +2,30 @@ from collections import deque, defaultdict
 from .defs.samplers import SAMPLERS
 from .utils.log import print_warning
 
+KNOWN_SAMPLER_CLASSES = {
+    "KSampler",
+    "KSamplerAdvanced",
+    "SamplerCustom",
+    "KSamplerSelect",
+    "KSampler_inspire",
+    "KSamplerAdvancedPipe",
+    "KSamplerPipe",
+    "FluxKSampler",
+    "FluxSampler",
+    "SamplerCustomAdvanced",
+}
+SAMPLER_HINT_KEYS = {
+    "seed",
+    "steps",
+    "cfg",
+    "sampler_name",
+    "noise_seed",
+    "denoise",
+    "cfg_guider",
+    "noise",
+    "sigmas",
+}
+
 class Trace:
     _trace_cache = {}
 
@@ -97,10 +121,34 @@ class Trace:
         return results
 
     @classmethod
-    def find_sampler_node_id(cls, trace_tree):
-        node = cls.find_node_by_class_types(trace_tree, set(SAMPLERS.keys()))
+    def find_sampler_node_id(cls, trace_tree, prompt=None):
+        node = cls.find_node_by_class_types(
+            trace_tree,
+            KNOWN_SAMPLER_CLASSES | set(SAMPLERS.keys()),
+        )
         if node:
             return node
+
+        if prompt:
+            for node_id in trace_tree:
+                node = prompt.get(str(node_id))
+                if not node:
+                    continue
+                inputs = node.get("inputs", {})
+                has_positive_negative = (
+                    "positive" in inputs and "negative" in inputs
+                )
+                has_sampler_hints = bool(SAMPLER_HINT_KEYS & set(inputs.keys()))
+                has_advanced_guider = (
+                    ("cfg_guider" in inputs or "guider" in inputs)
+                    and ("sigmas" in inputs or "sampler" in inputs)
+                )
+                if (
+                    (has_positive_negative and has_sampler_hints)
+                    or has_advanced_guider
+                ):
+                    return node_id
+
         print_warning("Could not find a sampler node in the trace tree!")
 
     @classmethod

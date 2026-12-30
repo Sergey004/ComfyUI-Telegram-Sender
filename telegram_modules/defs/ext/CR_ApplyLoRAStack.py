@@ -21,7 +21,7 @@ def get_cr_lora_info_from_widgets(input_data):
     while True:
         # Get the raw values for the current LoRA
         lora_name_raw = input_data[0].get(f"lora_name_{i}")
-        
+
         # Unwrap the value to get the actual string
         lora_name = _unwrap_input_value(lora_name_raw)
 
@@ -35,9 +35,9 @@ def get_cr_lora_info_from_widgets(input_data):
         names.append(lora_name)
         model_strengths.append(model_strength)
         clip_strengths.append(clip_strength)
-        
+
         i += 1
-        
+
     return names, model_strengths, clip_strengths
 
 def get_cr_lora_names_from_node(node_id, obj, prompt, extra_data, outputs, input_data):

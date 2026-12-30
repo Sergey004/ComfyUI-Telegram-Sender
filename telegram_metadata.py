@@ -29,7 +29,10 @@ class TelegramMetadata:
         trace_tree_from_this_node = Trace.trace(hook.current_save_image_node_id, prompt)
         inputs_before_this_node = Trace.filter_inputs_by_trace_tree(inputs, trace_tree_from_this_node, prefer_nearest)
 
-        sampler_node_id = Trace.find_sampler_node_id(trace_tree_from_this_node)
+        sampler_node_id = Trace.find_sampler_node_id(
+            trace_tree_from_this_node,
+            prompt,
+        )
         if sampler_node_id:
             trace_tree_from_sampler_node = Trace.trace(sampler_node_id, prompt)
             inputs_before_sampler_node = Trace.filter_inputs_by_trace_tree(inputs, trace_tree_from_sampler_node, prefer_nearest)
