@@ -284,6 +284,7 @@ def _make_request(
     """
     if cancel_event is not None and cancel_event.is_set():
         return {}
+    original_data = data
     headers = dict(headers or {})
 
     headers["User-Agent"] = USER_AGENT
@@ -323,7 +324,7 @@ def _make_request(
                     return {}
             else:
                 time.sleep(delay)
-            return _make_request(endpoint, method, data, params, headers, retry_count + 1, cancel_event)
+            return _make_request(endpoint, method, original_data, params, headers, retry_count + 1, cancel_event)
         raise CivitaiAPIError(0, "Request timeout after max retries")
     except requests.exceptions.ConnectionError as e:
         if retry_count < MAX_RETRIES:
@@ -334,7 +335,7 @@ def _make_request(
                     return {}
             else:
                 time.sleep(delay)
-            return _make_request(endpoint, method, data, params, headers, retry_count + 1, cancel_event)
+            return _make_request(endpoint, method, original_data, params, headers, retry_count + 1, cancel_event)
         raise CivitaiAPIError(0, f"Connection error: {e}")
     
     if resp.status_code == 200:
@@ -352,7 +353,7 @@ def _make_request(
                     return {}
             else:
                 time.sleep(delay)
-            return _make_request(endpoint, method, data, params, headers, retry_count + 1, cancel_event)
+            return _make_request(endpoint, method, original_data, params, headers, retry_count + 1, cancel_event)
     
     print_error(f" HTTP error {resp.status_code}: {resp.text[:200]}")
     raise CivitaiAPIError(resp.status_code, resp.text[:500])

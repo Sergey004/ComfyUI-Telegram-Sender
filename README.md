@@ -477,7 +477,7 @@ Pull requests are welcome! For major changes, please open an issue first to disc
 
 Based on <https://github.com/Sergey004/sd_telegram_sender>
 
-Based on a heavily modified <https://github.com/edelvarden/comfyui_image_metadata_extension> + <https://github.com/Santodan/revived_comfyui_image_metadata_extension>
+Based on a heavily modified <https://github.com/edelvarden/comfyui_image_metadata_extension> + <https://github.com/Santodan/revived_comfyui_image_metadata_extension> + <https://github.com/cyberdeliaAI/comfyui-cyberdelia-metadata/>
 
 
 

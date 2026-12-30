@@ -3,6 +3,7 @@ from .validators import is_positive_prompt, is_negative_prompt
 from .formatters import (
     calc_model_hash,
     calc_upscale_hash,
+    format_upscale_model_name,
     calc_vae_hash,
     calc_lora_hash,
     calc_unet_hash,
@@ -29,6 +30,10 @@ def is_latent_excuted(node_id, obj, prompt, extra_data, outputs, input_data_all)
 
 CAPTURE_FIELD_LIST = {
     "CheckpointLoaderSimple": {
+        MetaField.MODEL_NAME: {"field_name": "ckpt_name"},
+        MetaField.MODEL_HASH: {"field_name": "ckpt_name", "format": calc_model_hash},
+    },
+    "Checkpoint Loader with Name (Image Saver)": {
         MetaField.MODEL_NAME: {"field_name": "ckpt_name"},
         MetaField.MODEL_HASH: {"field_name": "ckpt_name", "format": calc_model_hash},
     },
@@ -110,7 +115,10 @@ CAPTURE_FIELD_LIST = {
         MetaField.LORA_STRENGTH_CLIP: {"value": 0},
     },
     "UpscaleModelLoader": {
-        MetaField.UPSCALE_MODEL_NAME: {"field_name": "model_name"},
+        MetaField.UPSCALE_MODEL_NAME: {
+            "field_name": "model_name",
+            "format": format_upscale_model_name,
+        },
         MetaField.UPSCALE_MODEL_HASH: {
             "field_name": "model_name",
             "format": calc_upscale_hash,
@@ -126,6 +134,9 @@ CAPTURE_FIELD_LIST = {
     },
     "RandomNoise": {
         MetaField.SEED: {"field_name": "noise_seed"},
+    },
+    "Seed (rgthree)": {
+        MetaField.SEED: {"field_name": "seed"},
     },
     "BasicScheduler": {
         MetaField.STEPS: {"field_name": "steps"},
