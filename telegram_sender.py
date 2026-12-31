@@ -1,8 +1,10 @@
 import asyncio
 import ast
+import io
 import os
 import re
 import requests
+from urllib3.filepost import encode_multipart_formdata
 import threading
 import json
 import shutil
@@ -619,7 +621,9 @@ class TelegramSender:
     @staticmethod
     def _upload_timeout(file_size_mb):
         read_timeout = max(300, min(900, 60 + int(file_size_mb * 10)))
-        return (10, read_timeout)
+        # urllib3 applies the connect timeout while sending the body too. With a
+        # file-like body it limits each chunk, not the whole upload.
+        return (30, read_timeout)
 
     @staticmethod
     def _send_upload(image_path, chat_id, bot_token, as_document, retry_count, retry_delay):
@@ -633,10 +637,14 @@ class TelegramSender:
         for attempt in range(attempts):
             try:
                 with open(image_path, "rb") as image_file:
+                    body, content_type = encode_multipart_formdata({
+                        "chat_id": str(chat_id),
+                        param_name: (os.path.basename(image_path), image_file.read()),
+                    })
                     with requests.post(
                         url,
-                        data={"chat_id": chat_id},
-                        files={param_name: image_file},
+                        data=io.BytesIO(body),
+                        headers={"Content-Type": content_type},
                         timeout=timeout,
                     ) as response:
                         if response.ok:
